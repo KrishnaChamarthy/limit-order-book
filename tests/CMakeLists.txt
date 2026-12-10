@@ -1,6 +1,10 @@
 find_package(GTest REQUIRED)
 
-add_executable(run_tests test_engine.cpp)
+add_executable(run_tests
+    test_engine.cpp
+    test_order_index.cpp
+    test_differential.cpp
+)
 
 # Link the core library and Google Test
 target_link_libraries(run_tests PRIVATE core_engine GTest::gtest_main)

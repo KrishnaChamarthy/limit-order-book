@@ -23,6 +23,9 @@ void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 int main() {
     auto* book = new lob::LimitOrderBook(100000);
+    uint64_t filled = 0;
+    auto on_fill = [&](const lob::Fill& f) { filled += f.quantity; };
+    book->set_fill_handler(on_fill);
 
     g_counting = true;
     uint64_t id = 1;
@@ -43,6 +46,11 @@ int main() {
         std::printf("FAIL: %zu heap allocations on the hot path\n", g_allocs);
         return 1;
     }
-    std::printf("OK: 0 heap allocations across %llu orders\n", (unsigned long long)id - 1);
+    if (filled == 0) {
+        std::printf("FAIL: workload produced no fills\n");
+        return 1;
+    }
+    std::printf("OK: 0 heap allocations across %llu orders (%llu shares filled)\n",
+                (unsigned long long)id - 1, (unsigned long long)filled);
     return 0;
 }
