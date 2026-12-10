@@ -20,6 +20,8 @@ namespace lob {
                 }
             }
 
+            [[nodiscard]] inline bool empty() const noexcept { return free_list.empty(); }
+
             [[nodiscard]] inline Order* allocate() noexcept {
                 if (free_list.empty()) [[unlikely]] {
                     return nullptr;

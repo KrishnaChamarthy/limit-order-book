@@ -3,10 +3,10 @@
 
 namespace lob {
 
-    void LimitOrderBook::cancel_order(uint64_t id) {
+    bool LimitOrderBook::cancel_order(uint64_t id) {
         Order* order = order_map.find(id);
         if (!order) [[unlikely]] {
-            return;
+            return false;
         }
 
         if (order->is_buy){
@@ -17,11 +17,20 @@ namespace lob {
 
         order_map.erase(id);
         pool.deallocate(order);
+        return true;
     }
 
-    void LimitOrderBook::add_order(uint64_t id, bool is_buy, uint32_t price, uint32_t qty) {
-        
+    AddResult LimitOrderBook::add_order(uint64_t id, bool is_buy, uint32_t price, uint32_t qty) {
+        if (price == 0 || price >= MAX_PRICE_TICKS) [[unlikely]] return AddResult::InvalidPrice;
+        if (qty == 0) [[unlikely]] return AddResult::InvalidQuantity;
+        if (order_map.find(id)) [[unlikely]] return AddResult::DuplicateId;
+        // Reject up front rather than after a partial fill, so a rejected order
+        // never has side effects on the book.
+        if (pool.empty()) [[unlikely]] return AddResult::BookFull;
+
         if (is_buy) {
+            // best_ask == MAX_PRICE_TICKS when there are no asks, and price is
+            // always < MAX_PRICE_TICKS, so this loop cannot run past the array.
             while(qty > 0 && price >= best_ask){
                 PriceLevel& level = asks[best_ask];
                 Order* resting = level.head;
@@ -49,8 +58,6 @@ namespace lob {
 
             if (qty > 0){
                 Order* new_order = pool.allocate();
-                if (!new_order) [[unlikely]] return;
-
                 new_order->order_id = id;
                 new_order->is_buy = true;
                 new_order->price_tick = price;
@@ -64,8 +71,10 @@ namespace lob {
                 }
             }
         } else {
+            // best_bid == 0 when there are no bids, and price is always >= 1,
+            // so this loop terminates once the bid side is exhausted.
             while(qty > 0 && price <= best_bid){
-                PriceLevel&  level = bids[best_bid];
+                PriceLevel& level = bids[best_bid];
                 Order* resting = level.head;
 
                 while(resting && qty > 0){
@@ -84,7 +93,6 @@ namespace lob {
 
                 if (level.head == nullptr){
                     do {
-                        if (best_bid == 0) break;
                         best_bid--;
                     } while (best_bid > 0 && bids[best_bid].head == nullptr);
                 }
@@ -92,8 +100,6 @@ namespace lob {
 
             if (qty > 0){
                 Order* new_order = pool.allocate();
-                if (!new_order) [[unlikely]] return;
-
                 new_order->order_id = id;
                 new_order->is_buy = false;
                 new_order->price_tick = price;
@@ -107,7 +113,8 @@ namespace lob {
                 }
             }
         }
-        
+
+        return AddResult::Accepted;
     }
 
 }

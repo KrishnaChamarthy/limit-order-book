@@ -42,3 +42,46 @@ TEST(EngineTest, CrossMatching){
 
     SUCCEED();
 }
+
+TEST(EngineTest, RejectsInvalidPrice) {
+    LimitOrderBook engine(16);
+    EXPECT_EQ(engine.add_order(1, true, 0, 10), AddResult::InvalidPrice);
+    EXPECT_EQ(engine.add_order(2, false, 0, 10), AddResult::InvalidPrice);   // used to hang
+    EXPECT_EQ(engine.add_order(3, true, MAX_PRICE_TICKS, 10), AddResult::InvalidPrice);
+    EXPECT_EQ(engine.add_order(4, false, MAX_PRICE_TICKS + 5, 10), AddResult::InvalidPrice);
+    EXPECT_EQ(engine.add_order(5, true, MAX_PRICE_TICKS - 1, 10), AddResult::Accepted);
+    EXPECT_EQ(engine.add_order(6, false, 1, 10), AddResult::Accepted);
+}
+
+TEST(EngineTest, RejectsZeroQuantity) {
+    LimitOrderBook engine(16);
+    EXPECT_EQ(engine.add_order(1, true, 100, 0), AddResult::InvalidQuantity);
+    EXPECT_FALSE(engine.cancel_order(1));
+}
+
+TEST(EngineTest, RejectsDuplicateRestingId) {
+    LimitOrderBook engine(16);
+    EXPECT_EQ(engine.add_order(1, true, 100, 10), AddResult::Accepted);
+    EXPECT_EQ(engine.add_order(1, false, 200, 10), AddResult::DuplicateId);
+    EXPECT_TRUE(engine.cancel_order(1));
+    EXPECT_EQ(engine.add_order(1, false, 200, 10), AddResult::Accepted);   // free again
+}
+
+TEST(EngineTest, SellIntoEmptyBookTerminates) {
+    LimitOrderBook engine(16);
+    EXPECT_EQ(engine.add_order(1, false, 1, 10), AddResult::Accepted);
+    EXPECT_EQ(engine.add_order(2, true, MAX_PRICE_TICKS - 1, 10), AddResult::Accepted);
+}
+
+TEST(EngineTest, RejectsWhenFullWithoutTouchingBook) {
+    LimitOrderBook engine(2);
+    EXPECT_EQ(engine.add_order(1, false, 100, 10), AddResult::Accepted);
+    EXPECT_EQ(engine.add_order(2, false, 101, 10), AddResult::Accepted);
+    EXPECT_EQ(engine.add_order(3, true, 100, 10), AddResult::BookFull);
+    EXPECT_TRUE(engine.cancel_order(1));   // still resting, untouched
+}
+
+TEST(EngineTest, CancelUnknownIdReturnsFalse) {
+    LimitOrderBook engine(16);
+    EXPECT_FALSE(engine.cancel_order(42));
+}
