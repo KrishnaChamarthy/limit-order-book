@@ -4,12 +4,10 @@
 namespace lob {
 
     void LimitOrderBook::cancel_order(uint64_t id) {
-        auto it = order_map.find(id);
-        if (it == order_map.end()) [[unlikely]] {
+        Order* order = order_map.find(id);
+        if (!order) [[unlikely]] {
             return;
         }
-
-        Order* order = it->second;
 
         if (order->is_buy){
             bids[order->price_tick].remove(order);
@@ -17,7 +15,7 @@ namespace lob {
             asks[order->price_tick].remove(order);
         }
 
-        order_map.erase(it);
+        order_map.erase(id);
         pool.deallocate(order);
     }
 
@@ -59,7 +57,7 @@ namespace lob {
                 new_order->quantity = qty;
 
                 bids[price].append(new_order);
-                order_map[id] = new_order;
+                (void)order_map.insert(id, new_order);
 
                 if (price > best_bid){
                     best_bid = price;
@@ -102,7 +100,7 @@ namespace lob {
                 new_order->quantity = qty;
 
                 asks[price].append(new_order);
-                order_map[id] = new_order;
+                (void)order_map.insert(id, new_order);
 
                 if (price < best_ask){
                     best_ask = price;
