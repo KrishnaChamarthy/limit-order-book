@@ -3,16 +3,58 @@
 
 namespace lob {
 
+    // Price levels are scanned linearly when the best level empties. This is
+    // cheap when the book is dense near the touch but is O(gap in ticks) in the
+    // worst case.
+    void LimitOrderBook::advance_best_ask() noexcept {
+        do {
+            best_ask_++;
+        } while (best_ask_ < MAX_PRICE_TICKS && asks[best_ask_].head == nullptr);
+    }
+
+    void LimitOrderBook::retreat_best_bid() noexcept {
+        do {
+            best_bid_--;
+        } while (best_bid_ > 0 && bids[best_bid_].head == nullptr);
+    }
+
+    // Fill `qty` against `level` in time priority until one is exhausted.
+    void LimitOrderBook::match(PriceLevel& level, uint64_t taker_id, bool taker_is_buy,
+                               uint32_t price, uint32_t& qty) noexcept {
+        Order* resting = level.head;
+        while (resting && qty > 0) {
+            uint32_t fill_qty = std::min(qty, resting->quantity);
+            qty -= fill_qty;
+            resting->quantity -= fill_qty;
+            level.volume -= fill_qty;
+
+            if (fill_handler) {
+                fill_handler(Fill{resting->order_id, taker_id, price, fill_qty, taker_is_buy}, fill_ctx);
+            }
+
+            if (resting->quantity == 0) {
+                Order* next_resting = resting->next;
+                level.remove(resting);   // quantity is 0, so volume is unchanged
+                order_map.erase(resting->order_id);
+                pool.deallocate(resting);
+                resting = next_resting;
+            }
+        }
+    }
+
     bool LimitOrderBook::cancel_order(uint64_t id) {
         Order* order = order_map.find(id);
         if (!order) [[unlikely]] {
             return false;
         }
 
-        if (order->is_buy){
-            bids[order->price_tick].remove(order);
+        uint32_t price = order->price_tick;
+        if (order->is_buy) {
+            bids[price].remove(order);
+            if (price == best_bid_ && bids[price].head == nullptr) retreat_best_bid();
         } else {
-            asks[order->price_tick].remove(order);
+            asks[price].remove(order);
+            if (price == best_ask_ && asks[price].head == nullptr) advance_best_ask();
         }
 
         order_map.erase(id);
@@ -29,88 +71,37 @@ namespace lob {
         if (pool.empty()) [[unlikely]] return AddResult::BookFull;
 
         if (is_buy) {
-            // best_ask == MAX_PRICE_TICKS when there are no asks, and price is
+            // best_ask_ == MAX_PRICE_TICKS when there are no asks, and price is
             // always < MAX_PRICE_TICKS, so this loop cannot run past the array.
-            while(qty > 0 && price >= best_ask){
-                PriceLevel& level = asks[best_ask];
-                Order* resting = level.head;
-
-                while(resting && qty > 0){
-                    uint32_t fill_qty = std::min(qty, resting->quantity);
-                    qty -= fill_qty;
-                    resting->quantity -= fill_qty;
-
-                    if (resting->quantity == 0){
-                        Order* next_resting = resting->next;
-                        level.remove(resting);
-                        order_map.erase(resting->order_id);
-                        pool.deallocate(resting);
-                        resting = next_resting;
-                    }
-                }
-
-                if (level.head == nullptr){
-                    do {
-                        best_ask++;
-                    } while(best_ask < MAX_PRICE_TICKS && asks[best_ask].head == nullptr);
-                }
-            }
-
-            if (qty > 0){
-                Order* new_order = pool.allocate();
-                new_order->order_id = id;
-                new_order->is_buy = true;
-                new_order->price_tick = price;
-                new_order->quantity = qty;
-
-                bids[price].append(new_order);
-                (void)order_map.insert(id, new_order);
-
-                if (price > best_bid){
-                    best_bid = price;
-                }
+            while (qty > 0 && price >= best_ask_) {
+                PriceLevel& level = asks[best_ask_];
+                match(level, id, true, best_ask_, qty);
+                if (level.head == nullptr) advance_best_ask();
             }
         } else {
-            // best_bid == 0 when there are no bids, and price is always >= 1,
+            // best_bid_ == 0 when there are no bids, and price is always >= 1,
             // so this loop terminates once the bid side is exhausted.
-            while(qty > 0 && price <= best_bid){
-                PriceLevel& level = bids[best_bid];
-                Order* resting = level.head;
-
-                while(resting && qty > 0){
-                    uint32_t fill_qty = std::min(qty, resting->quantity);
-                    qty -= fill_qty;
-                    resting->quantity -= fill_qty;
-
-                    if (resting->quantity == 0){
-                        Order* next_resting = resting->next;
-                        level.remove(resting);
-                        order_map.erase(resting->order_id);
-                        pool.deallocate(resting);
-                        resting = next_resting;
-                    }
-                }
-
-                if (level.head == nullptr){
-                    do {
-                        best_bid--;
-                    } while (best_bid > 0 && bids[best_bid].head == nullptr);
-                }
+            while (qty > 0 && price <= best_bid_) {
+                PriceLevel& level = bids[best_bid_];
+                match(level, id, false, best_bid_, qty);
+                if (level.head == nullptr) retreat_best_bid();
             }
+        }
 
-            if (qty > 0){
-                Order* new_order = pool.allocate();
-                new_order->order_id = id;
-                new_order->is_buy = false;
-                new_order->price_tick = price;
-                new_order->quantity = qty;
+        if (qty > 0) {
+            Order* new_order = pool.allocate();
+            new_order->order_id = id;
+            new_order->is_buy = is_buy;
+            new_order->price_tick = price;
+            new_order->quantity = qty;
 
+            (void)order_map.insert(id, new_order);
+            if (is_buy) {
+                bids[price].append(new_order);
+                if (price > best_bid_) best_bid_ = price;
+            } else {
                 asks[price].append(new_order);
-                (void)order_map.insert(id, new_order);
-
-                if (price < best_ask){
-                    best_ask = price;
-                }
+                if (price < best_ask_) best_ask_ = price;
             }
         }
 
