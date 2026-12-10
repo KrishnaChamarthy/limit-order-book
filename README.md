@@ -1,90 +1,125 @@
-# Ultra-Low Latency Limit Order Book (LOB)
+# Limit Order Book
 
-![C++](https://img.shields.io/badge/c++-%2300599C.svg?style=for-the-badge&logo=c%2B%2B&logoColor=white)
-![CMake](https://img.shields.io/badge/CMake-%23008FBA.svg?style=for-the-badge&logo=cmake&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)
+A single-threaded limit order book and matching engine in C++20. It does
+price-time priority matching over a fixed range of integer price ticks and
+allocates no heap memory after construction.
 
-A high-performance, $O(1)$ limit order book and matching engine written in C++20. Designed specifically for simulated high-frequency trading (HFT) workloads, this engine bypasses standard library containers to eliminate dynamic memory allocation on the critical path, achieving nanosecond-level latency.
+This is a learning project. There is no networking, persistence or market
+data feed, and no order types other than plain limit orders.
 
-## ⚡ Performance & Benchmarks
+## Features
 
-The engine's throughput and latency were profiled using **Google Benchmark**. The benchmark simulates a full order lifecycle: aggressive allocation, insertion, hash map lookup, unlinking, and deallocation.
+- Limit orders with price-time (FIFO) priority. Executions happen at the
+  resting order's price.
+- Cancel by order ID.
+- Queries: `best_bid()`, `best_ask()`, `volume_at(price)`,
+  `volume_at(is_buy, price)`, `order_count()`, `contains(id)`.
+- Fills are reported through a callback (function pointer + context, or
+  any callable), synchronously and in match order.
+- Input validation: `add_order` returns `AddResult` and rejects
+  out-of-range prices, zero quantity, IDs that are already resting, and
+  orders that arrive when the book is full.
 
-- **Latency:** `23.7 ns` per order lifecycle.
-- **Throughput:** `~42,000,000` operations per second (single-threaded).
+```cpp
+lob::LimitOrderBook book(/*capacity=*/1024);
 
-```text
-------------------------------------------------------------
-Benchmark                  Time             CPU   Iterations
-------------------------------------------------------------
-BM_OrderLifecycle       23.7 ns         23.7 ns     29305133
+auto on_fill = [](const lob::Fill& f) { /* f.maker_id, f.taker_id, f.price, f.quantity */ };
+book.set_fill_handler(on_fill);   // stored by reference: must outlive the book
 
+book.add_order(1, /*is_buy=*/false, /*price=*/101, /*qty=*/50);
+book.add_order(2, /*is_buy=*/true,  /*price=*/101, /*qty=*/20);   // fills 20 against #1
+book.best_ask();      // 101
+book.volume_at(101);  // 30
+book.cancel_order(1);
 ```
 
-_(Hardware: Apple M-Series ARM64 / Note: Production deployments targeting x86-64 Linux with CPU pinning and 64-byte cache-line alignment yield further reductions in L1 cache misses)._
+## Design
 
-## 🧠 Architectural Design
+| Part | Choice | Cost |
+| --- | --- | --- |
+| Order storage | Fixed pool of `Order` objects with a free list, sized at construction | O(1) allocate/free |
+| Order lookup by ID | Open-addressing hash table (linear probing, backward-shift delete, load ≤ 0.5), sized at construction | O(1) expected |
+| Price levels | Flat array indexed by tick (`1 .. 99,999`), each an intrusive doubly linked FIFO with a running volume | O(1) append/remove |
+| Best bid/ask | Cached, and when a level empties the next one is found with a two-level bitmap of non-empty levels | a few word scans, at most 25 summary words |
 
-In high-frequency trading, OS context switches and CPU cache misses are fatal. This engine strictly adheres to hardware-aware engineering principles:
+All memory is allocated in the constructor. `tests/alloc_test.cpp`
+replaces global `operator new`, runs about 100k orders through add,
+cancel and matching, and fails if any allocation happens. It reports 0.
+Before the hash table replaced `std::unordered_map`, it reported one
+allocation per resting order.
 
-### 1. Zero Dynamic Allocation (Custom Memory Pool)
+Limitations:
 
-Dynamic memory allocation (`new`/`delete`) requires locks and OS interaction. This engine pre-allocates a massive contiguous block of `Order` objects at startup. During runtime, it uses a custom, lock-free stack allocator to claim and recycle memory in strict $O(1)$ time.
+- The price range is fixed at compile time (`MAX_PRICE_TICKS`), and each
+  side's level array is about 2.4 MB.
+- Capacity is fixed. A new order is rejected with `BookFull` when the pool
+  is empty, even if it would have matched without resting.
+- The engine is single-threaded and not thread-safe.
+- An ID can be reused once its order has fully filled or been cancelled.
 
-### 2. Intrusive Doubly-Linked Lists
+## Testing
 
-Standard linked lists (like `std::list`) wrap data in nodes, destroying memory contiguity and causing cache misses. This architecture uses an **intrusive** design: the `next` and `prev` pointers are stored directly inside the `alignas(64)` Order struct. This ensures the pointers and the trading data are loaded into the L1 CPU cache simultaneously.
+- Scenario tests for priority, partial fills, multi-level sweeps,
+  cancelling the best level and then crossing, and validation.
+- Unit tests for the hash table (against `std::unordered_map`) and the
+  bitmap (against `std::set`).
+- A randomized differential test. It sends the same random stream of
+  adds, cancels, duplicates, invalid inputs and large sweeps to the
+  engine and to a simple `std::map`-based reference book, then checks
+  that they agree on every result, every fill, the best prices, the order
+  count and per-level volume. It runs over many seeds, both ends of the
+  price range and a tiny capacity. To check that it can fail, I broke the
+  engine on purpose (a stale best price, an off-by-one in fill quantity,
+  a missing capacity check). The test caught all three.
+- The suite also runs clean under AddressSanitizer and
+  UndefinedBehaviorSanitizer.
 
-### 3. $O(1)$ Flat Array Price Levels
+## Benchmarks
 
-Instead of maintaining an $O(\log n)$ Red-Black tree (`std::map`) for price levels, the order book utilizes a flat array where the index represents the normalized price tick.
+Google Benchmark, Release build (`-O3 -march=native -flto`), median of 5
+repetitions. Measured on an **Apple M4 with macOS (arm64)**. I have not
+run it on x86-64 Linux, so expect different numbers there.
 
-- **Insertion:** $O(1)$ memory grab + $O(1)$ array lookup + $O(1)$ tail append.
-- **Cancellation:** $O(1)$ hash map address lookup + $O(1)$ intrusive unlink + $O(1)$ memory recycle.
+| Benchmark | What one iteration does | Time |
+| --- | --- | --- |
+| `AddCancel_EmptyBook` | add 1 order, cancel it | 26.7 ns |
+| `AddCancel_DeepBook/1000` | add 1 passive, cancel 1 random resting; ~1k resting | 40.6 ns |
+| `AddCancel_DeepBook/100000` | same, ~100k resting | 40.5 ns |
+| `AddCancel_DeepBook/1000000` | same, ~1M resting | 97.5 ns |
+| `Match_SingleFill` | rest 1 ask, cross it exactly | 49.3 ns |
+| `Match_Sweep/10/10` | rest 100 asks over 10 levels, sweep all with 1 order | 1.92 µs (~19 ns per order) |
+| `Match_Sweep/50/4` | rest 200 asks over 50 levels, sweep all | 3.88 µs (~19 ns per order) |
+| `MixedWorkload` | 1M ops: ~50% passive adds, ~30% cancels, ~20% marketable, ~10k-order book | **27.4 ns per op** (~36M ops/s) |
 
-## 🚀 Getting Started
+These are single-threaded throughput numbers from a tight loop, with no
+I/O and warm caches. They are not tail latencies and not end-to-end
+latencies.
 
-### Prerequisites
+## Build
 
-- C++20 compliant compiler (`GCC`, `Clang`, or `Apple Clang`)
-- `CMake` (>= 3.14)
-- `GoogleTest` and `Google Benchmark`
-
-### Build Instructions
-
-The project uses an out-of-source CMake build sequence.
+Requires a C++20 compiler, CMake ≥ 3.14, GoogleTest and Google Benchmark
+(`brew install googletest google-benchmark` or your distro's packages).
 
 ```bash
-# Clone the repository
-git clone [https://github.com/KrishnaChamarthy/limit-order-book.git](https://github.com/KrishnaChamarthy/limit-order-book.git)
-cd limit-order-book
-
-# Generate the build system (Ninja recommended for speed)
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-
-# Compile the engine, tests, and benchmarks
 cmake --build build
-
 ```
-
-### Running Tests & Benchmarks
-
-Verify correctness and memory safety:
 
 ```bash
-./build/tests/run_tests
-
+ctest --test-dir build
 ```
-
-Measure your machine's hardware latency:
 
 ```bash
 ./build/benchmarks/run_benchmarks
-
 ```
 
-## 🛠️ Future Optimizations (Roadmap)
+```bash
+./build/lob_app
+```
 
-- Replace `std::unordered_map` with a custom Robin Hood hash table for denser cache locality during order cancellations.
-- Implement `__builtin_prefetch` instructions to pull upcoming memory pool nodes into the L1 cache before the CPU pipeline demands them.
-- Wrap the engine in a kernel-bypass UDP network socket (e.g., Solarflare / OpenOnload) to ingest standard ITCH market data.
+## Possible next steps
+
+- Run the benchmarks on x86-64 Linux with the CPU pinned, and record
+  per-operation latency percentiles, not just mean throughput.
+- Add market, IOC and FOK orders, and order modification.
+- Support a configurable or sparse price range.
