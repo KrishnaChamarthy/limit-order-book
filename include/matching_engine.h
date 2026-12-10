@@ -2,6 +2,7 @@
 #include "order.h"
 #include "memory_pool.h"
 #include "order_index.h"
+#include "level_bitmap.h"
 #include <array>
 #include <optional>
 
@@ -70,6 +71,11 @@ namespace lob {
         private:
             std::array<PriceLevel, MAX_PRICE_TICKS> bids{};
             std::array<PriceLevel, MAX_PRICE_TICKS> asks{};
+
+            // One bit per non-empty level, so best price updates do not walk
+            // empty ticks.
+            LevelBitmap<MAX_PRICE_TICKS> bid_levels;
+            LevelBitmap<MAX_PRICE_TICKS> ask_levels;
 
             uint32_t best_bid_ = 0;                 // 0 == no bids
             uint32_t best_ask_ = MAX_PRICE_TICKS;   // MAX_PRICE_TICKS == no asks

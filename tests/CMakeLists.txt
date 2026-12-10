@@ -4,6 +4,7 @@ add_executable(run_tests
     test_engine.cpp
     test_order_index.cpp
     test_differential.cpp
+    test_level_bitmap.cpp
 )
 
 # Link the core library and Google Test

@@ -3,19 +3,17 @@
 
 namespace lob {
 
-    // Price levels are scanned linearly when the best level empties. This is
-    // cheap when the book is dense near the touch but is O(gap in ticks) in the
-    // worst case.
+    // Called after the best ask level empties. The bitmap's npos equals
+    // MAX_PRICE_TICKS, which is also the "no asks" sentinel.
     void LimitOrderBook::advance_best_ask() noexcept {
-        do {
-            best_ask_++;
-        } while (best_ask_ < MAX_PRICE_TICKS && asks[best_ask_].head == nullptr);
+        best_ask_ = static_cast<uint32_t>(ask_levels.next_at_or_after(best_ask_ + 1));
     }
 
+    // Called after the best bid level empties. Price 0 is never set, so
+    // reaching it (or npos) means "no bids".
     void LimitOrderBook::retreat_best_bid() noexcept {
-        do {
-            best_bid_--;
-        } while (best_bid_ > 0 && bids[best_bid_].head == nullptr);
+        size_t p = bid_levels.prev_at_or_before(best_bid_ - 1);
+        best_bid_ = (p == bid_levels.npos) ? 0 : static_cast<uint32_t>(p);
     }
 
     // Fill `qty` against `level` in time priority until one is exhausted.
@@ -51,10 +49,16 @@ namespace lob {
         uint32_t price = order->price_tick;
         if (order->is_buy) {
             bids[price].remove(order);
-            if (price == best_bid_ && bids[price].head == nullptr) retreat_best_bid();
+            if (bids[price].head == nullptr) {
+                bid_levels.clear(price);
+                if (price == best_bid_) retreat_best_bid();
+            }
         } else {
             asks[price].remove(order);
-            if (price == best_ask_ && asks[price].head == nullptr) advance_best_ask();
+            if (asks[price].head == nullptr) {
+                ask_levels.clear(price);
+                if (price == best_ask_) advance_best_ask();
+            }
         }
 
         order_map.erase(id);
@@ -76,7 +80,10 @@ namespace lob {
             while (qty > 0 && price >= best_ask_) {
                 PriceLevel& level = asks[best_ask_];
                 match(level, id, true, best_ask_, qty);
-                if (level.head == nullptr) advance_best_ask();
+                if (level.head == nullptr) {
+                    ask_levels.clear(best_ask_);
+                    advance_best_ask();
+                }
             }
         } else {
             // best_bid_ == 0 when there are no bids, and price is always >= 1,
@@ -84,7 +91,10 @@ namespace lob {
             while (qty > 0 && price <= best_bid_) {
                 PriceLevel& level = bids[best_bid_];
                 match(level, id, false, best_bid_, qty);
-                if (level.head == nullptr) retreat_best_bid();
+                if (level.head == nullptr) {
+                    bid_levels.clear(best_bid_);
+                    retreat_best_bid();
+                }
             }
         }
 
@@ -98,9 +108,11 @@ namespace lob {
             (void)order_map.insert(id, new_order);
             if (is_buy) {
                 bids[price].append(new_order);
+                bid_levels.set(price);
                 if (price > best_bid_) best_bid_ = price;
             } else {
                 asks[price].append(new_order);
+                ask_levels.set(price);
                 if (price < best_ask_) best_ask_ = price;
             }
         }
